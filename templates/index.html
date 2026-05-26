@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>RiskIQ | Credit Risk Assessment</title>
+    <!-- Use Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <!-- Include Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header>
+            <div class="logo">
+                <div class="logo-icon"></div>
+                <h1>RiskIQ</h1>
+            </div>
+            <p class="subtitle">AI-Powered Credit Risk Assessment</p>
+        </header>
+
+        <main class="dashboard">
+            <!-- Input Form Section -->
+            <section class="card form-section">
+                <h2>Borrower Profile</h2>
+                <form id="prediction-form">
+                    <div class="form-group">
+                        <label for="Payment_History">Payment History (0-10)</label>
+                        <input type="number" id="Payment_History" name="Payment_History" min="0" max="10" step="1" required placeholder="e.g. 8">
+                        <span class="tooltip">10 = Perfect, 0 = Terrible</span>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="Outstanding_Debts">Outstanding Debts ($)</label>
+                        <input type="number" id="Outstanding_Debts" name="Outstanding_Debts" min="0" required placeholder="e.g. 15000">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="Income_Level">Annual Income ($)</label>
+                        <input type="number" id="Income_Level" name="Income_Level" min="0" required placeholder="e.g. 65000">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="Credit_Utilization">Credit Utilization (%)</label>
+                        <input type="number" id="Credit_Utilization" name="Credit_Utilization" min="0" max="100" step="1" required placeholder="e.g. 35">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="Loan_History">Number of Previous Loans</label>
+                        <input type="number" id="Loan_History" name="Loan_History" min="0" required placeholder="e.g. 3">
+                    </div>
+
+                    <button type="submit" class="btn-primary" id="submit-btn">
+                        <span>Assess Risk</span>
+                        <div class="loader hidden" id="btn-loader"></div>
+                    </button>
+                </form>
+            </section>
+
+            <!-- Results Section -->
+            <section class="card results-section hidden" id="results-section">
+                <h2>Assessment Results</h2>
+                
+                <div class="risk-score-container">
+                    <div class="risk-ring" id="risk-ring">
+                        <div class="risk-value" id="risk-prob">0%</div>
+                        <div class="risk-label" id="risk-label">Unknown</div>
+                    </div>
+                </div>
+
+                <div class="feature-importance-container">
+                    <h3>Risk Drivers (SHAP Values)</h3>
+                    <p class="chart-desc">What features impacted this specific prediction the most?</p>
+                    <div class="chart-wrapper">
+                        <canvas id="shapChart"></canvas>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script>
+        let shapChartInstance = null;
+
+        document.getElementById('prediction-form').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const btn = document.getElementById('submit-btn');
+            const loader = document.getElementById('btn-loader');
+            const resultsSection = document.getElementById('results-section');
+            const btnText = btn.querySelector('span');
+
+            // UI State loading
+            btnText.textContent = "Analyzing...";
+            loader.classList.remove('hidden');
+            btn.disabled = true;
+
+            // Gather data
+            const formData = new FormData(e.target);
+            const data = Object.fromEntries(formData.entries());
+            
+            // Convert Credit Utilization from % to decimal for the model
+            data['Credit_Utilization'] = (parseFloat(data['Credit_Utilization']) / 100).toString();
+
+            try {
+                const response = await fetch('/predict', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(data)
+                });
+                
+                const result = await response.json();
+                
+                if (result.error) {
+                    alert('Error: ' + result.error);
+                } else {
+                    updateResults(result);
+                    resultsSection.classList.remove('hidden');
+                    // smooth scroll to results
+                    if(window.innerWidth <= 768) {
+                        resultsSection.scrollIntoView({behavior: "smooth"});
+                    }
+                }
+            } catch (err) {
+                alert('Request failed: ' + err);
+            } finally {
+                // Restore UI
+                btnText.textContent = "Assess Risk";
+                loader.classList.add('hidden');
+                btn.disabled = false;
+            }
+        });
+
+        function updateResults(result) {
+            // Update Risk Score Ring
+            const prob = (result.high_risk_probability * 100).toFixed(1);
+            const riskLabel = result.risk_level;
+            
+            document.getElementById('risk-prob').textContent = `${prob}%`;
+            document.getElementById('risk-label').textContent = riskLabel;
+            
+            const ring = document.getElementById('risk-ring');
+            
+            // Set ring color based on risk
+            let color = '#10b981'; // Green for low risk
+            if (prob > 70) color = '#ef4444'; // Red for high risk
+            else if (prob > 40) color = '#f59e0b'; // Yellow for medium
+            
+            // Create conic gradient for the ring
+            ring.style.background = `conic-gradient(${color} ${prob}%, rgba(255, 255, 255, 0.05) ${prob}%)`;
+
+            // Update Chart
+            updateChart(result.feature_importance);
+        }
+
+        function updateChart(importanceData) {
+            const ctx = document.getElementById('shapChart').getContext('2d');
+            
+            const labels = importanceData.map(d => d.feature.replace('_', ' '));
+            const values = importanceData.map(d => d.value);
+            // Red for increasing risk (positive), Green for decreasing risk (negative)
+            const bgColors = values.map(v => v > 0 ? 'rgba(239, 68, 68, 0.8)' : 'rgba(16, 185, 129, 0.8)');
+            const borderColors = values.map(v => v > 0 ? 'rgb(239, 68, 68)' : 'rgb(16, 185, 129)');
+
+            if (shapChartInstance) {
+                shapChartInstance.destroy();
+            }
+
+            // Global Chart config for dark theme
+            Chart.defaults.color = '#9ca3af';
+            Chart.defaults.font.family = 'Outfit';
+
+            shapChartInstance = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: labels,
+                    datasets: [{
+                        label: 'Impact on Risk Score',
+                        data: values,
+                        backgroundColor: bgColors,
+                        borderColor: borderColors,
+                        borderWidth: 1,
+                        borderRadius: 4
+                    }]
+                },
+                options: {
+                    indexAxis: 'y',
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            callbacks: {
+                                label: function(context) {
+                                    let val = context.raw.toFixed(4);
+                                    let effect = context.raw > 0 ? 'Increases Risk' : 'Decreases Risk';
+                                    return `${effect} (${val})`;
+                                }
+                            }
+                        }
+                    },
+                    scales: {
+                        x: {
+                            grid: { color: 'rgba(255, 255, 255, 0.05)' },
+                            title: { display: true, text: 'SHAP Value' }
+                        },
+                        y: {
+                            grid: { display: false }
+                        }
+                    }
+                }
+            });
+        }
+    </script>
+</body>
+</html>
